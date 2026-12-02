@@ -1,0 +1,9 @@
+# داده‌ها و کلیدهای واقعی هرگز در گیت نباید باشند
+.env
+synapse/
+pgdata/
+*.sql
+*.key
+*.signing.key
+homeserver.yaml
+*.log
