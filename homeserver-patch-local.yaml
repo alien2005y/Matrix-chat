@@ -1,0 +1,25 @@
+# در synapse/homeserver.yaml بخش database پیش‌فرض (sqlite) را حذف کنید
+# و این بخش‌ها را جایگزین/اضافه کنید
+
+database:
+  name: psycopg2
+  args:
+    user: synapse
+    password: localtest123
+    database: synapse
+    host: postgres
+    cp_min: 5
+    cp_max: 10
+
+# کاربران فقط با دستور register_new_matrix_user ساخته می‌شوند
+enable_registration: false
+
+# رمزنگاری سرتاسری اجباری
+encryption_enabled_by_default_for_room_type: all
+
+# بدون اتصال به سرورهای دیگر
+federation_domain_whitelist: []
+
+allow_guest_access: false
+report_stats: false
+max_upload_size: 50M
