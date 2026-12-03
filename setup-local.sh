@@ -16,9 +16,9 @@ if [ ! -f synapse/homeserver.yaml ]; then
     "$IMG" generate
 
   echo "==> Applying local settings"
-  docker run --rm -v "$PWD/synapse:/data" \
+  docker run --rm --entrypoint python -v "$PWD/synapse:/data" \
     -v "$PWD/patch_homeserver.py:/patch_homeserver.py:ro" \
-    "$IMG" python /patch_homeserver.py
+    "$IMG" /patch_homeserver.py
 fi
 
 echo "==> Starting containers"
