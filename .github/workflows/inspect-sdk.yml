@@ -12,12 +12,16 @@ jobs:
       - name: Dump SDK API
         shell: bash {0}
         run: |
-          unzip -l sdk.aar 2>/dev/null | head -0
           curl -sSLo sdk.aar https://repo1.maven.org/maven2/org/matrix/rustcomponents/sdk-android/26.12.02/sdk-android-26.12.02.aar
-          mkdir x && cd x && unzip -q ../sdk.aar classes.jar && mkdir c && cd c && unzip -q ../classes.jar
-          echo "=== CLASSES ==="; ls ..; unzip -l ../../sdk.aar | head -20; find . -name '*.class' | grep -v '[$]' | sed 's|^\./||;s|\.class$||' | sort | tr '\n' ' '
-          echo; for c in ClientBuilder Client RoomListService RoomList RoomListEntriesUpdate RoomListEntry RoomListItem Room RoomInfo SyncService SyncServiceBuilder Timeline TimelineItem TimelineDiff TimelineListener Encryption SessionVerificationController CreateRoomParameters Session RoomListEntriesDynamicFilterKind RoomListDynamicEntriesController RoomListEntriesWithDynamicAdaptersResult RoomListEntriesListener QrCodeData; do
-            f=$(find . -name "$c.class" | head -1); echo "=== $c ($f) ==="; [ -n "$f" ] && javap -public -cp . "$(echo $f | sed 's|^\./||;s|\.class$||;s|/|.|g')" ; done
-          for c in 'RoomListEntriesUpdate$' 'TimelineChange' 'LoginDetails' 'OidcConfiguration' 'AuthenticationData' 'TimelineItemContent' 'MsgLikeKind' 'MsgLikeContent' 'RoomListEntriesDynamicFilterKind' 'RoomListEntry'; do
-            for f in $(find . -name "$c*.class" | head -30); do echo "=== $f ==="; javap -public -cp . "$(echo $f | sed 's|^\./||;s|\.class$||;s|/|.|g')" | head -30; done; done
-          echo "=== top-level fun list ==="; javap -public -cp . org.matrix.rustcomponents.sdk.MatrixSdkKt 2>/dev/null | head -50 || true
+          mkdir -p x/c && cd x/c && unzip -q -o ../../sdk.aar classes.jar -d .. && unzip -q -o ../classes.jar
+          find . -name '*.class' | sed 's|^\./||;s|\.class$||;s|/|.|g' | sort > ../all.txt
+          wc -l ../all.txt
+          echo "=== NAMES (no inner) ==="; grep -v '[$]' ../all.txt | sed 's/.*\.//' | tr '\n' ' '
+          echo
+          dump() { echo "=== $1 ==="; javap -public -cp . "$1" 2>&1 | head -${2:-80}; }
+          for n in ClientBuilder Client Room RoomListService RoomList RoomListItem SyncService SyncServiceBuilder Timeline Encryption CreateRoomParameters Session RoomListEntriesWithDynamicAdaptersResult RoomListDynamicEntriesController RoomListEntriesListener TimelineListener RoomInfo LoginDetails AuthenticationData OidcData OAuthData; do
+            c=$(grep -E "\.$n\$" ../all.txt | head -1); [ -n "$c" ] && dump "$c" 120 || echo "--- missing $n"
+          done
+          for n in 'RoomListEntriesUpdate' 'RoomListEntriesDynamicFilterKind' 'TimelineChange' 'TimelineItemContent' 'MsgLikeKind' 'AuthenticationData'; do
+            for c in $(grep -E "\.$n[\$]?" ../all.txt | head -25); do dump "$c" 25; done
+          done
