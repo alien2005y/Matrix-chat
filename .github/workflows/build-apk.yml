@@ -9,7 +9,13 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # این مخزن با فرمت sha256 ساخته شده؛ actions/checkout فقط sha1 می‌سازد، پس دستی می‌گیریم
+      - name: Checkout (sha256 repo)
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --force FETCH_HEAD
 
       - uses: actions/setup-java@v4
         with:
