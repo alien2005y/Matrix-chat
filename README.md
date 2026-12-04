@@ -1,50 +1,30 @@
-# راه‌اندازی آزمایشی Matrix
+# پیتیست چت — اپ اندروید پیام‌رسان Matrix
 
-## پیش‌نیاز
-- سرور لینوکس (اوبونتو ۲۲/۲۴) با Docker و Docker Compose
-- دو ساب‌دامنه که به IP سرور اشاره کنند: `matrix.example.com` و `chat.example.com`
-- پورت‌های ۸۰ و ۴۴۳ باز باشند
+اپ اندروید اختصاصی (نوشته‌شده با Kotlin و Jetpack Compose) برای سرور Matrix داخلی `chat.pitist.ir`.
+بدون هیچ وابستگی به سرویس خارجی (بدون FCM/گوگل). رمزنگاری سرتاسری (E2EE) با Matrix Rust SDK.
 
-## مراحل
+## راه‌اندازی
 
-1. همه فایل‌ها را در یک پوشه (مثلاً `matrix-lab`) بگذارید و `example.com` را در `Caddyfile` و `element-config.json` با دامنه خودتان عوض کنید.
+1. محتوای فایل `ca.crt` (گواهی CA خودتان) را در این مسیر بگذارید:
+   `app/src/main/res/raw/pitist_ca.pem`
+2. (اختیاری) فونت B Yekan را در `app/src/main/assets/fonts/BYekan.ttf` بگذارید. به مجوز فونت دقت کنید.
+3. (اختیاری ولی توصیه‌شده) امضای ثابت: در Settings → Secrets مخزن این‌ها را بسازید:
+   `KEYSTORE_B64` (فایل jks به‌صورت base64)، `KEYSTORE_PASSWORD`، `KEY_ALIAS`، `KEY_PASSWORD`.
+   بدون این‌ها، APK با کلید debug امضا می‌شود و هر بیلد امضای متفاوتی دارد (باید قبل از به‌روزرسانی، نسخه قبلی را پاک کنید).
+4. با هر push روی `main`، تب Actions → Build APK → Artifacts فایل APK را می‌دهد.
 
-2. رمز دیتابیس:
-```
-echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" > .env
-cat .env
-```
+## تنظیم لازم روی Synapse
 
-3. ساخت تنظیمات اولیه Synapse:
-```
-docker run -it --rm -v $(pwd)/synapse:/data \
-  -e SYNAPSE_SERVER_NAME=matrix.example.com \
-  -e SYNAPSE_REPORT_STATS=no \
-  matrixdotorg/synapse:latest generate
-```
-
-4. فایل `synapse/homeserver.yaml` را باز کنید و محتوای `homeserver-patch.yaml` را اعمال کنید (رمز دیتابیس را همان مقدار `.env` بگذارید).
-
-5. اجرا:
-```
-docker compose up -d
-docker compose logs -f synapse
+```yaml
+auto_accept_invites:
+  enabled: true
+  only_for_direct_messages: true
+user_directory:
+  enabled: true
+  search_all_users: true
 ```
 
-6. ساخت ادمین:
-```
-docker compose exec synapse register_new_matrix_user \
-  -c /data/homeserver.yaml -u admin -a http://localhost:8008
-```
+## نکات
 
-7. ورود: آدرس `https://chat.example.com` را باز کنید و با ادمین وارد شوید.
-
-8. ساخت توکن دعوت برای کاربران جدید (در Element: Settings، یا با API ادمین). کاربران با توکن ثبت‌نام می‌کنند.
-
-## اپ موبایل
-اپ **Element** (اندروید/iOS) را نصب کنید، «Edit» کنار آدرس سرور را بزنید و `https://matrix.example.com` را وارد کنید.
-
-## بکاپ و امنیت (حتی در آزمایش)
-- بکاپ: `docker compose exec postgres pg_dump -U synapse synapse > backup.sql` و کپی پوشه `synapse/` (شامل کلید امضا)
-- فایروال: `ufw allow 22,80,443/tcp && ufw enable`
-- کاربران باید کلید بکاپ رمزنگاری را در Element ذخیره کنند.
+- کلید بازیابی را حتماً از منوی اپ بسازید و جای امن نگه دارید؛ بدون آن با گم شدن گوشی تاریخچه پیام‌ها از بین می‌رود.
+- اعلان‌ها فقط «پیام جدید» نشان می‌دهند (بدون محتوا). در شیائومی، بهینه‌سازی باتری و اجرای خودکار را برای اپ خاموش/مجاز کنید.

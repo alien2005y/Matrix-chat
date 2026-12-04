@@ -1,9 +1,19 @@
-# داده‌ها و کلیدهای واقعی هرگز در گیت نباید باشند
-.env
-synapse/
-pgdata/
-*.sql
+# کلیدها و اطلاعات حساس هرگز نباید داخل گیت باشند
+*.jks
+*.keystore
 *.key
 *.signing.key
-homeserver.yaml
-*.log
+.env
+local.properties
+
+# خروجی بیلد
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+
+# IDE
+.idea/
+*.iml
+.DS_Store

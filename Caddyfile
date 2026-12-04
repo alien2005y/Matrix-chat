@@ -1,8 +1,0 @@
-# دامنه‌ها را با دامنه واقعی خودتان عوض کنید
-matrix.example.com {
-	reverse_proxy synapse:8008
-}
-
-chat.example.com {
-	reverse_proxy element:80
-}

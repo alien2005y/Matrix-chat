@@ -1,0 +1,383 @@
+package ir.pitist.chat.data
+
+import android.content.Context
+import ir.pitist.chat.BuildConfig
+import ir.pitist.chat.Config
+import ir.pitist.chat.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.matrix.rustcomponents.sdk.Client
+import org.matrix.rustcomponents.sdk.ClientBuilder
+import org.matrix.rustcomponents.sdk.CreateRoomParameters
+import org.matrix.rustcomponents.sdk.EnableRecoveryProgress
+import org.matrix.rustcomponents.sdk.EnableRecoveryProgressListener
+import org.matrix.rustcomponents.sdk.MsgLikeKind
+import org.matrix.rustcomponents.sdk.ProfileDetails
+import org.matrix.rustcomponents.sdk.RoomListEntriesDynamicFilterKind
+import org.matrix.rustcomponents.sdk.RoomListEntriesListener
+import org.matrix.rustcomponents.sdk.RoomListEntriesUpdate
+import org.matrix.rustcomponents.sdk.RoomListEntriesWithDynamicAdaptersResult
+import org.matrix.rustcomponents.sdk.RoomListItem
+import org.matrix.rustcomponents.sdk.RoomListService
+import org.matrix.rustcomponents.sdk.RoomPreset
+import org.matrix.rustcomponents.sdk.RoomVisibility
+import org.matrix.rustcomponents.sdk.Session
+import org.matrix.rustcomponents.sdk.SlidingSyncVersion
+import org.matrix.rustcomponents.sdk.SlidingSyncVersionBuilder
+import org.matrix.rustcomponents.sdk.SyncService
+import org.matrix.rustcomponents.sdk.TaskHandle
+import org.matrix.rustcomponents.sdk.Timeline
+import org.matrix.rustcomponents.sdk.TimelineDiff
+import org.matrix.rustcomponents.sdk.TimelineItem
+import org.matrix.rustcomponents.sdk.TimelineItemContent
+import org.matrix.rustcomponents.sdk.TimelineListener
+import org.matrix.rustcomponents.sdk.messageEventContentFromMarkdown
+import java.io.File
+
+/**
+ * تنها نقطه‌ای که با Matrix Rust SDK کار می‌کند.
+ * اگر امضای API کتابخانه بین نسخه‌ها عوض شد، فقط همین فایل باید اصلاح شود.
+ *
+ * امنیت شبکه: کتابخانه Rust از Network Security Config اندروید استفاده نمی‌کند،
+ * پس گواهی CA داخلی را مستقیم به ClientBuilder می‌دهیم و CAهای عمومی را خاموش می‌کنیم؛
+ * یعنی اپ فقط به سرور خودمان اعتماد می‌کند.
+ */
+class MatrixService(private val context: Context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val store = SessionStore(context)
+    private val startMutex = Mutex()
+    private val dataDir = File(context.filesDir, "matrix").apply { mkdirs() }
+    private val cacheDir = File(context.cacheDir, "matrix").apply { mkdirs() }
+
+    private val _auth = MutableStateFlow<AuthState>(AuthState.Unknown)
+    val auth: StateFlow<AuthState> = _auth.asStateFlow()
+
+    private val _rooms = MutableStateFlow<List<RoomSummary>>(emptyList())
+    val rooms: StateFlow<List<RoomSummary>> = _rooms.asStateFlow()
+
+    private var client: Client? = null
+    private var syncService: SyncService? = null
+    private var roomListService: RoomListService? = null
+    private var roomEntries: RoomListEntriesWithDynamicAdaptersResult? = null
+
+    private val roomItems = mutableListOf<RoomListItem>()
+    private val lastUnread = mutableMapOf<String, Long>()
+    private var refreshJob: Job? = null
+
+    /** برای اعلان پیام جدید وقتی اپ در پس‌زمینه است. */
+    var onNewMessage: ((roomId: String, roomName: String) -> Unit)? = null
+    @Volatile var appVisible: Boolean = false
+    @Volatile var activeRoomId: String? = null
+
+    val currentUserId: String? get() = store.load()?.userId
+
+    fun hasSavedSession(): Boolean = store.hasSession()
+
+    // ---------------------------------------------------------------- ورود
+
+    private fun caPem(): ByteArray =
+        context.resources.openRawResource(R.raw.pitist_ca).use { it.readBytes() }
+
+    private suspend fun newClient(homeserverUrl: String): Client =
+        ClientBuilder()
+            .homeserverUrl(homeserverUrl)
+            .sessionPaths(dataDir.absolutePath, cacheDir.absolutePath)
+            .slidingSyncVersionBuilder(SlidingSyncVersionBuilder.DiscoverNative)
+            .disableBuiltInRootCertificates()
+            .addRootCertificates(listOf(caPem()))
+            .userAgent("PitistChat/${BuildConfig.VERSION_NAME}")
+            .build()
+
+    /** اگر نشست ذخیره‌شده‌ای هست، بازیابی و همگام‌سازی را شروع می‌کند. چندبار صدا زدنش بی‌خطر است. */
+    suspend fun ensureStarted() = startMutex.withLock {
+        if (client != null) return@withLock
+        val saved = store.load()
+        if (saved == null) {
+            _auth.value = AuthState.LoggedOut
+            return@withLock
+        }
+        try {
+            val c = newClient(saved.homeserverUrl)
+            c.restoreSession(
+                Session(
+                    accessToken = saved.accessToken,
+                    refreshToken = saved.refreshToken,
+                    userId = saved.userId,
+                    deviceId = saved.deviceId,
+                    homeserverUrl = saved.homeserverUrl,
+                    oidcData = null,
+                    slidingSyncVersion = SlidingSyncVersion.Native,
+                )
+            )
+            startSync(c)
+        } catch (e: Exception) {
+            _auth.value = AuthState.LoggedOut
+            throw e
+        }
+    }
+
+    suspend fun login(username: String, password: String) = startMutex.withLock {
+        val c = newClient(Config.HOMESERVER_URL)
+        c.login(username.trim(), password, Config.DEVICE_NAME, null)
+        val s = c.session()
+        store.save(
+            SessionStore.Saved(
+                accessToken = s.accessToken,
+                refreshToken = s.refreshToken,
+                userId = s.userId,
+                deviceId = s.deviceId,
+                homeserverUrl = s.homeserverUrl,
+            )
+        )
+        startSync(c)
+    }
+
+    suspend fun logout() = startMutex.withLock {
+        runCatching { syncService?.stop() }
+        runCatching { client?.logout() }
+        client = null
+        syncService = null
+        roomListService = null
+        roomEntries = null
+        synchronized(roomItems) { roomItems.clear() }
+        lastUnread.clear()
+        _rooms.value = emptyList()
+        store.clear()
+        dataDir.deleteRecursively()
+        dataDir.mkdirs()
+        cacheDir.deleteRecursively()
+        cacheDir.mkdirs()
+        _auth.value = AuthState.LoggedOut
+    }
+
+    private suspend fun startSync(c: Client) {
+        client = c
+        val sync = c.syncService().finish()
+        syncService = sync
+        val rls = sync.roomListService()
+        roomListService = rls
+
+        val result = rls.allRooms().entriesWithDynamicAdapters(
+            100u,
+            object : RoomListEntriesListener {
+                override fun onUpdate(roomEntriesUpdate: List<RoomListEntriesUpdate>) {
+                    applyRoomUpdates(roomEntriesUpdate)
+                }
+            },
+        )
+        roomEntries = result
+        result.controller().setFilter(RoomListEntriesDynamicFilterKind.NonLeft)
+
+        sync.start()
+        _auth.value = AuthState.LoggedIn
+    }
+
+    // ------------------------------------------------------------ لیست چت‌ها
+
+    private fun applyRoomUpdates(updates: List<RoomListEntriesUpdate>) {
+        synchronized(roomItems) {
+            for (u in updates) {
+                when (u) {
+                    is RoomListEntriesUpdate.Append -> roomItems.addAll(u.values)
+                    is RoomListEntriesUpdate.Clear -> roomItems.clear()
+                    is RoomListEntriesUpdate.PushFront -> roomItems.add(0, u.value)
+                    is RoomListEntriesUpdate.PushBack -> roomItems.add(u.value)
+                    is RoomListEntriesUpdate.PopFront -> if (roomItems.isNotEmpty()) roomItems.removeAt(0)
+                    is RoomListEntriesUpdate.PopBack -> if (roomItems.isNotEmpty()) roomItems.removeAt(roomItems.lastIndex)
+                    is RoomListEntriesUpdate.Insert -> roomItems.add(u.index.toInt(), u.value)
+                    is RoomListEntriesUpdate.Set -> roomItems[u.index.toInt()] = u.value
+                    is RoomListEntriesUpdate.Remove -> roomItems.removeAt(u.index.toInt())
+                    is RoomListEntriesUpdate.Truncate -> while (roomItems.size > u.length.toInt()) roomItems.removeAt(roomItems.lastIndex)
+                    is RoomListEntriesUpdate.Reset -> {
+                        roomItems.clear()
+                        roomItems.addAll(u.values)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        refreshSummaries()
+    }
+
+    private fun refreshSummaries() {
+        val snapshot = synchronized(roomItems) { roomItems.toList() }
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
+            val list = snapshot.map { item ->
+                val info = runCatching { item.roomInfo() }.getOrNull()
+                RoomSummary(
+                    id = item.id(),
+                    name = info?.displayName ?: item.displayName() ?: item.id(),
+                    unread = (info?.numUnreadMessages ?: 0uL).toLong(),
+                    isDirect = info?.isDirect ?: false,
+                )
+            }
+            notifyNewMessages(list)
+            _rooms.value = list
+        }
+    }
+
+    private fun notifyNewMessages(list: List<RoomSummary>) {
+        for (r in list) {
+            val prev = lastUnread[r.id]
+            val watching = appVisible && activeRoomId == r.id
+            if (prev != null && r.unread > prev && !watching) {
+                onNewMessage?.invoke(r.id, r.name)
+            }
+            lastUnread[r.id] = r.unread
+        }
+    }
+
+    // ------------------------------------------------------------ شروع گفتگو
+
+    suspend fun searchUsers(term: String): List<UserSummary> {
+        val c = client ?: return emptyList()
+        return c.searchUsers(term, 20uL).results.map {
+            UserSummary(userId = it.userId, displayName = it.displayName ?: it.userId)
+        }
+    }
+
+    /** اگر گفتگوی مستقیمی با این کاربر هست همان را برمی‌گرداند، وگرنه یک گفتگوی رمزنگاری‌شده می‌سازد. */
+    suspend fun openOrCreateDirectChat(userId: String): String {
+        val c = client ?: error("وارد نشده‌اید")
+        val existing = runCatching { c.getDmRoom(userId)?.id() }.getOrNull()
+        if (existing != null) return existing
+        return c.createRoom(
+            CreateRoomParameters(
+                name = null,
+                topic = null,
+                isEncrypted = true,
+                isDirect = true,
+                visibility = RoomVisibility.Private,
+                preset = RoomPreset.TRUSTED_PRIVATE_CHAT,
+                invite = listOf(userId),
+                avatar = null,
+                powerLevelContentOverride = null,
+                joinRuleOverride = null,
+                historyVisibilityOverride = null,
+                canonicalAlias = null,
+            )
+        )
+    }
+
+    // ------------------------------------------------------- کلید بازیابی E2EE
+
+    /** کلید بازیابی می‌سازد. اگر کاربر دستگاهش را گم کند، فقط با همین کلید می‌تواند تاریخچه را برگرداند. */
+    suspend fun createRecoveryKey(): String {
+        val c = client ?: error("وارد نشده‌اید")
+        return c.encryption().enableRecovery(
+            false,
+            null,
+            object : EnableRecoveryProgressListener {
+                override fun onUpdate(status: EnableRecoveryProgress) {}
+            },
+        )
+    }
+
+    suspend fun recoverWithKey(key: String) {
+        val c = client ?: error("وارد نشده‌اید")
+        c.encryption().recover(key.trim())
+    }
+
+    // ------------------------------------------------------------------ چت
+
+    suspend fun openChat(roomId: String): ChatSession {
+        val c = client ?: error("وارد نشده‌اید")
+        val room = c.getRoom(roomId) ?: error("گفتگو پیدا نشد")
+        val timeline = room.timeline()
+        return ChatSession(timeline).also { it.start() }
+    }
+
+    class ChatSession(private val timeline: Timeline) {
+        private val items = mutableListOf<TimelineItem>()
+        private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+        val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+        private var handle: TaskHandle? = null
+
+        suspend fun start() {
+            handle = timeline.addListener(object : TimelineListener {
+                override fun onUpdate(diff: List<TimelineDiff>) {
+                    apply(diff)
+                }
+            })
+            runCatching { timeline.paginateBackwards(40u) }
+        }
+
+        suspend fun loadOlder() {
+            runCatching { timeline.paginateBackwards(30u) }
+        }
+
+        suspend fun send(text: String) {
+            val t = text.trim()
+            if (t.isEmpty()) return
+            timeline.send(messageEventContentFromMarkdown(t))
+        }
+
+        fun close() {
+            runCatching { handle?.cancel() }
+        }
+
+        private fun apply(diff: List<TimelineDiff>) {
+            synchronized(items) {
+                for (d in diff) {
+                    when (d) {
+                        is TimelineDiff.Append -> items.addAll(d.values)
+                        is TimelineDiff.Clear -> items.clear()
+                        is TimelineDiff.PushFront -> items.add(0, d.value)
+                        is TimelineDiff.PushBack -> items.add(d.value)
+                        is TimelineDiff.PopFront -> if (items.isNotEmpty()) items.removeAt(0)
+                        is TimelineDiff.PopBack -> if (items.isNotEmpty()) items.removeAt(items.lastIndex)
+                        is TimelineDiff.Insert -> items.add(d.index.toInt(), d.value)
+                        is TimelineDiff.Set -> items[d.index.toInt()] = d.value
+                        is TimelineDiff.Remove -> items.removeAt(d.index.toInt())
+                        is TimelineDiff.Truncate -> while (items.size > d.length.toInt()) items.removeAt(items.lastIndex)
+                        is TimelineDiff.Reset -> {
+                            items.clear()
+                            items.addAll(d.values)
+                        }
+                        else -> Unit
+                    }
+                }
+                _messages.value = items.mapNotNull { toMessage(it) }
+            }
+        }
+
+        private fun toMessage(item: TimelineItem): ChatMessage? {
+            val ev = item.asEvent() ?: return null
+            val content = ev.content
+            val body: String
+            var undecryptable = false
+            if (content is TimelineItemContent.MsgLike) {
+                when (val kind = content.content.kind) {
+                    is MsgLikeKind.Message -> body = kind.content.body
+                    is MsgLikeKind.UnableToDecrypt -> {
+                        body = "🔒 این پیام روی این دستگاه قابل خواندن نیست"
+                        undecryptable = true
+                    }
+                    else -> return null
+                }
+            } else {
+                return null
+            }
+            val profile = ev.senderProfile
+            val name = (profile as? ProfileDetails.Ready)?.displayName ?: ev.sender
+            return ChatMessage(
+                id = item.uniqueId().id,
+                sender = name,
+                isOwn = ev.isOwn,
+                body = body,
+                timeMs = ev.timestamp.toLong(),
+                undecryptable = undecryptable,
+            )
+        }
+    }
+}
