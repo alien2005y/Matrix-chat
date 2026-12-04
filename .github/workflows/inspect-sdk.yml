@@ -10,10 +10,12 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Dump SDK API
+        shell: bash {0}
         run: |
+          unzip -l sdk.aar 2>/dev/null | head -0
           curl -sSLo sdk.aar https://repo1.maven.org/maven2/org/matrix/rustcomponents/sdk-android/26.12.02/sdk-android-26.12.02.aar
           mkdir x && cd x && unzip -q ../sdk.aar classes.jar && mkdir c && cd c && unzip -q ../classes.jar
-          echo "=== CLASSES ==="; find . -name '*.class' | grep -v '\$' | sed 's|^\./||;s|\.class$||' | sort | tr '\n' ' '
+          echo "=== CLASSES ==="; ls ..; unzip -l ../../sdk.aar | head -20; find . -name '*.class' | grep -v '[$]' | sed 's|^\./||;s|\.class$||' | sort | tr '\n' ' '
           echo; for c in ClientBuilder Client RoomListService RoomList RoomListEntriesUpdate RoomListEntry RoomListItem Room RoomInfo SyncService SyncServiceBuilder Timeline TimelineItem TimelineDiff TimelineListener Encryption SessionVerificationController CreateRoomParameters Session RoomListEntriesDynamicFilterKind RoomListDynamicEntriesController RoomListEntriesWithDynamicAdaptersResult RoomListEntriesListener QrCodeData; do
             f=$(find . -name "$c.class" | head -1); echo "=== $c ($f) ==="; [ -n "$f" ] && javap -public -cp . "$(echo $f | sed 's|^\./||;s|\.class$||;s|/|.|g')" ; done
           for c in 'RoomListEntriesUpdate$' 'TimelineChange' 'LoginDetails' 'OidcConfiguration' 'AuthenticationData' 'TimelineItemContent' 'MsgLikeKind' 'MsgLikeContent' 'RoomListEntriesDynamicFilterKind' 'RoomListEntry'; do
