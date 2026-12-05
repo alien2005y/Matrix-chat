@@ -35,6 +35,7 @@ import ir.pitist.chat.ui.NewChatScreen
 import ir.pitist.chat.ui.PitistTheme
 import ir.pitist.chat.ui.RecoveryScreen
 import ir.pitist.chat.ui.RoomListScreen
+import ir.pitist.chat.ui.VerificationDialog
 import kotlinx.coroutines.launch
 
 private sealed interface Screen {
@@ -119,6 +120,8 @@ private fun AppRoot(
     val scope = rememberCoroutineScope()
     val auth by matrix.auth.collectAsStateWithLifecycle()
     val rooms by matrix.rooms.collectAsStateWithLifecycle()
+    val deviceVerified by matrix.deviceVerified.collectAsStateWithLifecycle()
+    val verification by matrix.verification.collectAsStateWithLifecycle()
     var screen by remember { mutableStateOf<Screen>(Screen.Rooms) }
     var newChatError by remember { mutableStateOf<String?>(null) }
 
@@ -143,12 +146,15 @@ private fun AppRoot(
 
         AuthState.LoggedOut -> LoginScreen(onLogin = { u, p -> matrix.login(u, p) })
 
-        AuthState.LoggedIn -> when (val s = screen) {
+        AuthState.LoggedIn -> {
+          when (val s = screen) {
             Screen.Rooms -> RoomListScreen(
                 rooms = rooms,
                 onOpen = { screen = Screen.Chat(it.id, it.name) },
                 onNewChat = { newChatError = null; screen = Screen.NewChat },
                 onRecovery = { screen = Screen.Recovery },
+                deviceVerified = deviceVerified,
+                onVerify = { scope.launch { matrix.requestVerification() } },
                 onBatterySettings = onBatterySettings,
                 onLogout = {
                     scope.launch {
@@ -192,6 +198,15 @@ private fun AppRoot(
                 BackHandler { screen = Screen.Rooms }
                 RecoveryScreen(matrix = matrix, onBack = { screen = Screen.Rooms })
             }
+          }
+          VerificationDialog(
+              state = verification,
+              onAccept = { scope.launch { matrix.acceptIncomingVerification() } },
+              onApprove = { scope.launch { matrix.approveVerification() } },
+              onDecline = { scope.launch { matrix.declineVerification() } },
+              onCancel = { scope.launch { matrix.cancelVerification() } },
+              onDismiss = { matrix.dismissVerification() },
+          )
         }
     }
 }
