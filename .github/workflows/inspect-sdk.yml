@@ -1,6 +1,8 @@
 name: Inspect SDK
+
 on:
   workflow_dispatch:
+
 jobs:
   inspect:
     runs-on: ubuntu-latest
@@ -9,19 +11,46 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Dump SDK API
-        shell: bash {0}
+
+      - name: Dump SDK API to run summary
         run: |
-          curl -sSLo sdk.aar https://repo1.maven.org/maven2/org/matrix/rustcomponents/sdk-android/26.12.02/sdk-android-26.12.02.aar
-          mkdir -p x/c && cd x/c && unzip -q -o ../../sdk.aar classes.jar -d .. && unzip -q -o ../classes.jar
+          V=26.12.02
+          curl -sSLo sdk.aar "https://repo1.maven.org/maven2/org/matrix/rustcomponents/sdk-android/$V/sdk-android-$V.aar"
+          mkdir -p x/c && cd x
+          unzip -q -o ../sdk.aar classes.jar
+          cd c && unzip -q -o ../classes.jar
+          P=org.matrix.rustcomponents.sdk
           find . -name '*.class' | sed 's|^\./||;s|\.class$||;s|/|.|g' | sort > ../all.txt
-          wc -l ../all.txt
-          echo "=== NAMES (no inner) ==="; grep -v '[$]' ../all.txt | sed 's/.*\.//' | tr '\n' ' '
-          echo
-          dump() { echo "=== $1 ==="; javap -public -cp . "$1" 2>&1 | head -${2:-80}; }
-          for n in ClientBuilder Client Room RoomListService RoomList RoomListItem SyncService SyncServiceBuilder Timeline Encryption CreateRoomParameters Session RoomListEntriesWithDynamicAdaptersResult RoomListDynamicEntriesController RoomListEntriesListener TimelineListener RoomInfo LoginDetails AuthenticationData OidcData OAuthData; do
-            c=$(grep -E "\.$n\$" ../all.txt | head -1); [ -n "$c" ] && dump "$c" 120 || echo "--- missing $n"
-          done
-          for n in 'RoomListEntriesUpdate' 'RoomListEntriesDynamicFilterKind' 'TimelineChange' 'TimelineItemContent' 'MsgLikeKind' 'AuthenticationData'; do
-            for c in $(grep -E "\.$n[\$]?" ../all.txt | head -25); do dump "$c" 25; done
-          done
+          dump() { javap -public -cp . "$1" 2>&1 | grep -v -E 'access\$|\$default|Companion|synthetic' ; }
+          {
+            echo "## Classes (names matching RoomList|Room$|SlidingSync|OAuth|Oidc|ClientBuilder|Session)"
+            echo '```'
+            grep -E "^$P\.(RoomList[A-Za-z]*|Room|SlidingSync[A-Za-z]*|OAuth[A-Za-z]*|Oidc[A-Za-z]*|ClientBuilder|Session)(\\$[A-Za-z]+)?$" ../all.txt
+            echo '```'
+            echo "## ClientBuilder"
+            echo '```'
+            dump $P.ClientBuilder | grep -i -E "root|cert|sliding|session|proxy|build|agent|homeserver|ssl|tls"
+            echo '```'
+            echo "## SlidingSyncVersionBuilder / SlidingSyncVersion"
+            echo '```'
+            dump $P.SlidingSyncVersionBuilder | head -30
+            dump $P.SlidingSyncVersion | head -30
+            echo '```'
+            echo "## Session"
+            echo '```'
+            dump $P.Session | grep -E "Session\(|get[A-Za-z]+\("
+            echo '```'
+            echo "## Room (selected members)"
+            echo '```'
+            dump $P.Room | grep -E " (id|displayName|roomInfo|timeline|isDirect)\("
+            echo '```'
+            echo "## RoomListService.allRooms and RoomList"
+            echo '```'
+            dump $P.RoomListService | grep -E "allRooms|room\("
+            dump $P.RoomList | grep -E "entries|loadingState"
+            echo '```'
+            echo "## RoomListEntriesUpdate subclasses"
+            echo '```'
+            for c in $(grep -E "^$P\.RoomListEntriesUpdate\\$" ../all.txt); do dump "$c" | grep -E "class|get[A-Za-z]+\("; done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
