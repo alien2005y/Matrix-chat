@@ -47,9 +47,31 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle :app:assembleRelease --stacktrace
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --console=plain 2>&1 | tee build.log
+
+      - name: Show errors in run summary
+        if: failure()
+        run: |
+          {
+            echo "## Build errors"
+            echo '```'
+            grep -n -E "^e: |What went wrong|Execution failed|Could not |Unresolved|error:" -A4 build.log | head -120 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload full build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:
           name: pitist-chat-apk
           path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          
