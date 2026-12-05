@@ -13,6 +13,7 @@ jobs:
           java-version: "17"
 
       - name: Dump SDK API to run summary
+        shell: bash {0}
         run: |
           V=26.12.02
           curl -sSLo sdk.aar "https://repo1.maven.org/maven2/org/matrix/rustcomponents/sdk-android/$V/sdk-android-$V.aar"
@@ -21,36 +22,27 @@ jobs:
           cd c && unzip -q -o ../classes.jar
           P=org.matrix.rustcomponents.sdk
           find . -name '*.class' | sed 's|^\./||;s|\.class$||;s|/|.|g' | sort > ../all.txt
-          dump() { javap -public -cp . "$1" 2>&1 | grep -v -E 'access\$|\$default|Companion|synthetic' ; }
+          dump() { javap -public -cp . "$1" 2>&1 | grep -v -E 'access\$|\$default|Companion|synthetic'; }
           {
-            echo "## Classes (names matching RoomList|Room$|SlidingSync|OAuth|Oidc|ClientBuilder|Session)"
+            echo "## Classes: Http|Cert|Tls|Proxy|RequestConfig"
             echo '```'
-            grep -E "^$P\.(RoomList[A-Za-z]*|Room|SlidingSync[A-Za-z]*|OAuth[A-Za-z]*|Oidc[A-Za-z]*|ClientBuilder|Session)(\\$[A-Za-z]+)?$" ../all.txt
+            grep -E "\.(Http|Cert|Tls|Proxy|RequestConfig|Ssl)[A-Za-z]*$" ../all.txt
             echo '```'
-            echo "## ClientBuilder"
+            echo "## HttpSettings"
             echo '```'
-            dump $P.ClientBuilder | grep -i -E "root|cert|sliding|session|proxy|build|agent|homeserver|ssl|tls"
+            dump $P.HttpSettings
             echo '```'
-            echo "## SlidingSyncVersionBuilder / SlidingSyncVersion"
+            echo "## RequestConfig"
             echo '```'
-            dump $P.SlidingSyncVersionBuilder | head -30
-            dump $P.SlidingSyncVersion | head -30
+            dump $P.RequestConfig | head -20
             echo '```'
-            echo "## Session"
+            echo "## RoomInfo getters"
             echo '```'
-            dump $P.Session | grep -E "Session\(|get[A-Za-z]+\("
-            echo '```'
-            echo "## Room (selected members)"
-            echo '```'
-            dump $P.Room | grep -E " (id|displayName|roomInfo|timeline|isDirect)\("
-            echo '```'
-            echo "## RoomListService.allRooms and RoomList"
-            echo '```'
-            dump $P.RoomListService | grep -E "allRooms|room\("
-            dump $P.RoomList | grep -E "entries|loadingState"
+            dump $P.RoomInfo | grep -E "getDisplayName|getNumUnread|isDirect|getId|getRawName"
             echo '```'
             echo "## RoomListEntriesUpdate subclasses"
             echo '```'
-            for c in $(grep -E "^$P\.RoomListEntriesUpdate\\$" ../all.txt); do dump "$c" | grep -E "class|get[A-Za-z]+\("; done
+            for c in $(grep -E "^$P\.RoomListEntriesUpdate\\$" ../all.txt); do echo "-- $c"; dump "$c" | grep -E "get[A-Za-z]+\("; done
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
