@@ -90,18 +90,23 @@ class MatrixService(private val context: Context) {
     private fun caPem(): ByteArray =
         context.resources.openRawResource(R.raw.pitist_ca).use { it.readBytes() }
 
-    /** گواهی CA داخلی را به نوع مورد نیاز SDK تبدیل می‌کند. اگر PEM مستقیم قبول نشد، DER را امتحان می‌کند. */
+    /**
+     * گواهی CA داخلی را به نوع مورد نیاز SDK تبدیل می‌کند.
+     * ابتدا فرمت DER (خود محتوای PEM بدون هدر) را امتحان می‌کنیم، چون بعضی نسخه‌ها
+     * فرمت را تا لحظه ساخت کلاینت اعتبارسنجی نمی‌کنند؛ اگر نشد خود PEM را می‌دهیم.
+     */
     private fun caCertificate(): HttpCertificate {
         val pem = caPem()
+        val b64 = String(pem, Charsets.US_ASCII)
+            .lineSequence()
+            .filter { !it.startsWith("-----") }
+            .joinToString("")
+            .trim()
+        val der = Base64.decode(b64, Base64.DEFAULT)
         return try {
-            HttpCertificate.fromBytes(pem)
+            HttpCertificate.fromBytes(der)
         } catch (e: Exception) {
-            val b64 = String(pem, Charsets.US_ASCII)
-                .lineSequence()
-                .filter { !it.startsWith("-----") }
-                .joinToString("")
-                .trim()
-            HttpCertificate.fromBytes(Base64.decode(b64, Base64.DEFAULT))
+            HttpCertificate.fromBytes(pem)
         }
     }
 
@@ -240,6 +245,174 @@ class MatrixService(private val context: Context) {
         refreshJob = scope.launch {
             val list = snapshot.map { item ->
                 val info = runCatching { item.roomInfo() }.getOrNull()
+                RoomSummary(
+                    id = item.id(),
+                    name = info?.displayName ?: item.displayName() ?: item.id(),
+                    unread = (info?.numUnreadMessages ?: 0uL).toLong(),
+                    isDirect = info?.isDirect ?: false,
+                )
+            }
+            notifyNewMessages(list)
+            _rooms.value = list
+        }
+    }
+
+    private fun notifyNewMessages(list: List<RoomSummary>) {
+        for (r in list) {
+            val prev = lastUnread[r.id]
+            val watching = appVisible && activeRoomId == r.id
+            if (prev != null && r.unread > prev && !watching) {
+                onNewMessage?.invoke(r.id, r.name)
+            }
+            lastUnread[r.id] = r.unread
+        }
+    }
+
+    // ------------------------------------------------------------ شروع گفتگو
+
+    suspend fun searchUsers(term: String): List<UserSummary> {
+        val c = client ?: return emptyList()
+        return c.searchUsers(term, 20uL).results.map {
+            UserSummary(userId = it.userId, displayName = it.displayName ?: it.userId)
+        }
+    }
+
+    /** اگر گفتگوی مستقیمی با این کاربر هست همان را برمی‌گرداند، وگرنه یک گفتگوی رمزنگاری‌شده می‌سازد. */
+    suspend fun openOrCreateDirectChat(userId: String): String {
+        val c = client ?: error("وارد نشده‌اید")
+        val existing = runCatching { c.getDmRoom(userId)?.id() }.getOrNull()
+        if (existing != null) return existing
+        return c.createRoom(
+            CreateRoomParameters(
+                name = null,
+                topic = null,
+                isEncrypted = true,
+                isDirect = true,
+                visibility = RoomVisibility.Private,
+                preset = RoomPreset.TRUSTED_PRIVATE_CHAT,
+                invite = listOf(userId),
+                avatar = null,
+                powerLevelContentOverride = null,
+                joinRuleOverride = null,
+                historyVisibilityOverride = null,
+                canonicalAlias = null,
+            )
+        )
+    }
+
+    // ------------------------------------------------------- کلید بازیابی E2EE
+
+    /** کلید بازیابی می‌سازد. اگر کاربر دستگاهش را گم کند، فقط با همین کلید می‌تواند تاریخچه را برگرداند. */
+    suspend fun createRecoveryKey(): String {
+        val c = client ?: error("وارد نشده‌اید")
+        return c.encryption().enableRecovery(
+            false,
+            null,
+            object : EnableRecoveryProgressListener {
+                override fun onUpdate(status: EnableRecoveryProgress) {}
+            },
+        )
+    }
+
+    suspend fun recoverWithKey(key: String) {
+        val c = client ?: error("وارد نشده‌اید")
+        c.encryption().recover(key.trim())
+    }
+
+    // ------------------------------------------------------------------ چت
+
+    suspend fun openChat(roomId: String): ChatSession {
+        val c = client ?: error("وارد نشده‌اید")
+        val room = c.getRoom(roomId) ?: error("گفتگو پیدا نشد")
+        val timeline = room.timeline()
+        return ChatSession(timeline).also { it.start() }
+    }
+
+    class ChatSession(private val timeline: Timeline) {
+        private val items = mutableListOf<TimelineItem>()
+        private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+        val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+        private var handle: TaskHandle? = null
+
+        suspend fun start() {
+            handle = timeline.addListener(object : TimelineListener {
+                override fun onUpdate(diff: List<TimelineDiff>) {
+                    apply(diff)
+                }
+            })
+            runCatching { timeline.paginateBackwards(40u) }
+        }
+
+        suspend fun loadOlder() {
+            runCatching { timeline.paginateBackwards(30u) }
+        }
+
+        suspend fun send(text: String) {
+            val t = text.trim()
+            if (t.isEmpty()) return
+            timeline.send(messageEventContentFromMarkdown(t))
+        }
+
+        fun close() {
+            runCatching { handle?.cancel() }
+        }
+
+        private fun apply(diff: List<TimelineDiff>) {
+            synchronized(items) {
+                for (d in diff) {
+                    when (d) {
+                        is TimelineDiff.Append -> items.addAll(d.values)
+                        is TimelineDiff.Clear -> items.clear()
+                        is TimelineDiff.PushFront -> items.add(0, d.value)
+                        is TimelineDiff.PushBack -> items.add(d.value)
+                        is TimelineDiff.PopFront -> if (items.isNotEmpty()) items.removeAt(0)
+                        is TimelineDiff.PopBack -> if (items.isNotEmpty()) items.removeAt(items.lastIndex)
+                        is TimelineDiff.Insert -> items.add(d.index.toInt(), d.value)
+                        is TimelineDiff.Set -> items[d.index.toInt()] = d.value
+                        is TimelineDiff.Remove -> items.removeAt(d.index.toInt())
+                        is TimelineDiff.Truncate -> while (items.size > d.length.toInt()) items.removeAt(items.lastIndex)
+                        is TimelineDiff.Reset -> {
+                            items.clear()
+                            items.addAll(d.values)
+                        }
+                        else -> Unit
+                    }
+                }
+                _messages.value = items.mapNotNull { toMessage(it) }
+            }
+        }
+
+        private fun toMessage(item: TimelineItem): ChatMessage? {
+            val ev = item.asEvent() ?: return null
+            val content = ev.content
+            val body: String
+            var undecryptable = false
+            if (content is TimelineItemContent.MsgLike) {
+                when (val kind = content.content.kind) {
+                    is MsgLikeKind.Message -> body = kind.content.body
+                    is MsgLikeKind.UnableToDecrypt -> {
+                        body = "🔒 این پیام روی این دستگاه قابل خواندن نیست"
+                        undecryptable = true
+                    }
+                    else -> return null
+                }
+            } else {
+                return null
+            }
+            val profile = ev.senderProfile
+            val name = (profile as? ProfileDetails.Ready)?.displayName ?: ev.sender
+            return ChatMessage(
+                id = item.uniqueId().id,
+                sender = name,
+                isOwn = ev.isOwn,
+                body = body,
+                timeMs = ev.timestamp.toLong(),
+                undecryptable = undecryptable,
+            )
+        }
+    }
+}
+unCatching { item.roomInfo() }.getOrNull()
                 RoomSummary(
                     id = item.id(),
                     name = info?.displayName ?: item.displayName() ?: item.id(),
