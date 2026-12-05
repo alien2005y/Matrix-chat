@@ -14,6 +14,7 @@ class SessionStore(context: Context) {
         val userId: String,
         val deviceId: String,
         val homeserverUrl: String,
+        val slidingSyncVersion: String = "UNSTABLE",
     )
 
     private val prefs = context.getSharedPreferences("session", Context.MODE_PRIVATE)
@@ -23,7 +24,8 @@ class SessionStore(context: Context) {
         val user = prefs.getString("userId", null) ?: return null
         val device = prefs.getString("deviceId", null) ?: return null
         val url = prefs.getString("homeserverUrl", null) ?: return null
-        return Saved(token, prefs.getString("refreshToken", null), user, device, url)
+        val sliding = prefs.getString("slidingSyncVersion", null) ?: "UNSTABLE"
+        return Saved(token, prefs.getString("refreshToken", null), user, device, url, sliding)
     }
 
     fun save(s: Saved) {
@@ -33,6 +35,7 @@ class SessionStore(context: Context) {
             .putString("userId", s.userId)
             .putString("deviceId", s.deviceId)
             .putString("homeserverUrl", s.homeserverUrl)
+            .putString("slidingSyncVersion", s.slidingSyncVersion)
             .apply()
     }
 
