@@ -1,6 +1,7 @@
 package ir.pitist.chat.data
 
 import android.content.Context
+import android.util.Base64
 import ir.pitist.chat.BuildConfig
 import ir.pitist.chat.Config
 import ir.pitist.chat.R
@@ -19,14 +20,16 @@ import org.matrix.rustcomponents.sdk.ClientBuilder
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
 import org.matrix.rustcomponents.sdk.EnableRecoveryProgress
 import org.matrix.rustcomponents.sdk.EnableRecoveryProgressListener
+import org.matrix.rustcomponents.sdk.HttpCertificate
+import org.matrix.rustcomponents.sdk.HttpSettings
 import org.matrix.rustcomponents.sdk.MsgLikeKind
 import org.matrix.rustcomponents.sdk.ProfileDetails
 import org.matrix.rustcomponents.sdk.RoomListEntriesDynamicFilterKind
 import org.matrix.rustcomponents.sdk.RoomListEntriesListener
 import org.matrix.rustcomponents.sdk.RoomListEntriesUpdate
 import org.matrix.rustcomponents.sdk.RoomListEntriesWithDynamicAdaptersResult
-import org.matrix.rustcomponents.sdk.RoomListItem
 import org.matrix.rustcomponents.sdk.RoomListService
+import org.matrix.rustcomponents.sdk.Room
 import org.matrix.rustcomponents.sdk.RoomPreset
 import org.matrix.rustcomponents.sdk.RoomVisibility
 import org.matrix.rustcomponents.sdk.Session
@@ -69,7 +72,7 @@ class MatrixService(private val context: Context) {
     private var roomListService: RoomListService? = null
     private var roomEntries: RoomListEntriesWithDynamicAdaptersResult? = null
 
-    private val roomItems = mutableListOf<RoomListItem>()
+    private val roomItems = mutableListOf<Room>()
     private val lastUnread = mutableMapOf<String, Long>()
     private var refreshJob: Job? = null
 
@@ -87,14 +90,35 @@ class MatrixService(private val context: Context) {
     private fun caPem(): ByteArray =
         context.resources.openRawResource(R.raw.pitist_ca).use { it.readBytes() }
 
+    /** گواهی CA داخلی را به نوع مورد نیاز SDK تبدیل می‌کند. اگر PEM مستقیم قبول نشد، DER را امتحان می‌کند. */
+    private fun caCertificate(): HttpCertificate {
+        val pem = caPem()
+        return try {
+            HttpCertificate.fromBytes(pem)
+        } catch (e: Exception) {
+            val b64 = String(pem, Charsets.US_ASCII)
+                .lineSequence()
+                .filter { !it.startsWith("-----") }
+                .joinToString("")
+                .trim()
+            HttpCertificate.fromBytes(Base64.decode(b64, Base64.DEFAULT))
+        }
+    }
+
     private suspend fun newClient(homeserverUrl: String): Client =
         ClientBuilder()
             .homeserverUrl(homeserverUrl)
             .sessionPaths(dataDir.absolutePath, cacheDir.absolutePath)
-            .slidingSyncVersionBuilder(SlidingSyncVersionBuilder.DiscoverNative)
-            .disableBuiltInRootCertificates()
-            .addRootCertificates(listOf(caPem()))
-            .userAgent("PitistChat/${BuildConfig.VERSION_NAME}")
+            .slidingSyncVersionBuilder(SlidingSyncVersionBuilder.DISCOVER)
+            .httpSettings(
+                HttpSettings(
+                    disableSslVerification = false,
+                    proxy = null,
+                    userAgent = "PitistChat/${BuildConfig.VERSION_NAME}",
+                    additionalRootCertificates = listOf(caCertificate()),
+                    disableBuiltInRootCertificates = true,
+                )
+            )
             .build()
 
     /** اگر نشست ذخیره‌شده‌ای هست، بازیابی و همگام‌سازی را شروع می‌کند. چندبار صدا زدنش بی‌خطر است. */
@@ -114,8 +138,9 @@ class MatrixService(private val context: Context) {
                     userId = saved.userId,
                     deviceId = saved.deviceId,
                     homeserverUrl = saved.homeserverUrl,
-                    oidcData = null,
-                    slidingSyncVersion = SlidingSyncVersion.Native,
+                    oauthData = null,
+                    slidingSyncVersion = runCatching { SlidingSyncVersion.valueOf(saved.slidingSyncVersion) }
+                        .getOrDefault(SlidingSyncVersion.UNSTABLE),
                 )
             )
             startSync(c)
@@ -136,6 +161,7 @@ class MatrixService(private val context: Context) {
                 userId = s.userId,
                 deviceId = s.deviceId,
                 homeserverUrl = s.homeserverUrl,
+                slidingSyncVersion = s.slidingSyncVersion.name,
             )
         )
         startSync(c)
