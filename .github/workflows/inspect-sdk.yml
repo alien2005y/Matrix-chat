@@ -12,7 +12,7 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Dump SDK API to run summary
+      - name: Dump full SDK API to a file
         shell: bash {0}
         run: |
           V=26.12.02
@@ -20,22 +20,20 @@ jobs:
           mkdir -p x/c && cd x
           unzip -q -o ../sdk.aar classes.jar
           cd c && unzip -q -o ../classes.jar
-          P=org.matrix.rustcomponents.sdk
           find . -name '*.class' | sed 's|^\./||;s|\.class$||;s|/|.|g' | sort > ../all.txt
-          dump() { javap -public -cp . "$1" 2>&1 | grep -v -E 'access\$|\$default|Companion|synthetic'; }
-          {
-            echo "## HttpCertificate"
-            echo '```'
-            dump $P.HttpCertificate
-            dump 'org.matrix.rustcomponents.sdk.HttpCertificate$Companion'
-            echo '```'
-            echo "## HttpCertificateInterface"
-            echo '```'
-            dump $P.HttpCertificateInterface
-            echo '```'
-            echo "## Functions mentioning Certificate"
-            echo '```'
-            javap -public -cp . org.matrix.rustcomponents.sdk.Matrix_sdk_ffiKt 2>/dev/null | grep -i -E "certificate"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^org\.matrix\.rustcomponents\.sdk\.' ../all.txt | grep -v -E '\$[0-9]+$' > ../list.txt
+          wc -l ../list.txt
+          xargs javap -public -cp . < ../list.txt 2>/dev/null \
+            | grep -v -E 'access\$|\$default|synthetic|callWithHandle|uniffiCloneHandle|getUniffiIsDestroyed|DefaultConstructorMarker|NoHandle|UniffiWithHandle|public void destroy|public synchronized void close' \
+            > ../../api-dump.txt
+          cd ../..
+          ls -la api-dump.txt
+          { echo "## SDK API dump"; echo "Lines: $(wc -l < api-dump.txt)"; echo "Download the artifact named sdk-api at the bottom of this page."; } >> "$GITHUB_STEP_SUMMARY"
           exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-api
+          path: api-dump.txt
+          if-no-files-found: error
+          
