@@ -24,25 +24,18 @@ jobs:
           find . -name '*.class' | sed 's|^\./||;s|\.class$||;s|/|.|g' | sort > ../all.txt
           dump() { javap -public -cp . "$1" 2>&1 | grep -v -E 'access\$|\$default|Companion|synthetic'; }
           {
-            echo "## Classes: Http|Cert|Tls|Proxy|RequestConfig"
+            echo "## HttpCertificate"
             echo '```'
-            grep -E "\.(Http|Cert|Tls|Proxy|RequestConfig|Ssl)[A-Za-z]*$" ../all.txt
+            dump $P.HttpCertificate
+            dump 'org.matrix.rustcomponents.sdk.HttpCertificate$Companion'
             echo '```'
-            echo "## HttpSettings"
+            echo "## HttpCertificateInterface"
             echo '```'
-            dump $P.HttpSettings
+            dump $P.HttpCertificateInterface
             echo '```'
-            echo "## RequestConfig"
+            echo "## Functions mentioning Certificate"
             echo '```'
-            dump $P.RequestConfig | head -20
-            echo '```'
-            echo "## RoomInfo getters"
-            echo '```'
-            dump $P.RoomInfo | grep -E "getDisplayName|getNumUnread|isDirect|getId|getRawName"
-            echo '```'
-            echo "## RoomListEntriesUpdate subclasses"
-            echo '```'
-            for c in $(grep -E "^$P\.RoomListEntriesUpdate\\$" ../all.txt); do echo "-- $c"; dump "$c" | grep -E "get[A-Za-z]+\("; done
+            javap -public -cp . org.matrix.rustcomponents.sdk.Matrix_sdk_ffiKt 2>/dev/null | grep -i -E "certificate"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
