@@ -18,6 +18,9 @@ import kotlinx.coroutines.sync.withLock
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientBuilder
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
+import org.matrix.rustcomponents.sdk.EditedContent
+import org.matrix.rustcomponents.sdk.EmbeddedEventDetails
+import org.matrix.rustcomponents.sdk.EventOrTransactionId
 import org.matrix.rustcomponents.sdk.EnableRecoveryProgress
 import org.matrix.rustcomponents.sdk.EnableRecoveryProgressListener
 import org.matrix.rustcomponents.sdk.HttpCertificate
@@ -33,6 +36,10 @@ import org.matrix.rustcomponents.sdk.Room
 import org.matrix.rustcomponents.sdk.RoomPreset
 import org.matrix.rustcomponents.sdk.RoomVisibility
 import org.matrix.rustcomponents.sdk.Session
+import org.matrix.rustcomponents.sdk.SessionVerificationController
+import org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate
+import org.matrix.rustcomponents.sdk.SessionVerificationData
+import org.matrix.rustcomponents.sdk.SessionVerificationRequestDetails
 import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 import org.matrix.rustcomponents.sdk.SlidingSyncVersionBuilder
 import org.matrix.rustcomponents.sdk.SyncService
@@ -42,8 +49,12 @@ import org.matrix.rustcomponents.sdk.TimelineDiff
 import org.matrix.rustcomponents.sdk.TimelineItem
 import org.matrix.rustcomponents.sdk.TimelineItemContent
 import org.matrix.rustcomponents.sdk.TimelineListener
+import org.matrix.rustcomponents.sdk.ReceiptType
+import org.matrix.rustcomponents.sdk.VerificationState
+import org.matrix.rustcomponents.sdk.VerificationStateListener
 import org.matrix.rustcomponents.sdk.messageEventContentFromMarkdown
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * تنها نقطه‌ای که با Matrix Rust SDK کار می‌کند.
@@ -182,6 +193,12 @@ class MatrixService(private val context: Context) {
         synchronized(roomItems) { roomItems.clear() }
         lastUnread.clear()
         _rooms.value = emptyList()
+        runCatching { verificationStateHandle?.cancel() }
+        verificationStateHandle = null
+        verificationController = null
+        pendingRequest = null
+        _verification.value = VerificationUi.Idle
+        _deviceVerified.value = null
         store.clear()
         dataDir.deleteRecursively()
         dataDir.mkdirs()
@@ -210,6 +227,7 @@ class MatrixService(private val context: Context) {
 
         sync.start()
         _auth.value = AuthState.LoggedIn
+        scope.launch { initVerification(c) }
     }
 
     // ------------------------------------------------------------ لیست چت‌ها
@@ -300,6 +318,124 @@ class MatrixService(private val context: Context) {
         )
     }
 
+    // ------------------------------------------------------------ تأیید دستگاه
+
+    private val _verification = MutableStateFlow<VerificationUi>(VerificationUi.Idle)
+    val verification: StateFlow<VerificationUi> = _verification.asStateFlow()
+
+    private val _deviceVerified = MutableStateFlow<Boolean?>(null)
+    val deviceVerified: StateFlow<Boolean?> = _deviceVerified.asStateFlow()
+
+    private var verificationController: SessionVerificationController? = null
+    private var verificationStateHandle: TaskHandle? = null
+    private var pendingRequest: SessionVerificationRequestDetails? = null
+
+    private suspend fun initVerification(c: Client) {
+        runCatching {
+            val enc = c.encryption()
+            _deviceVerified.value = enc.verificationState() == VerificationState.VERIFIED
+            verificationStateHandle = enc.verificationStateListener(object : VerificationStateListener {
+                override fun onUpdate(status: VerificationState) {
+                    _deviceVerified.value = status == VerificationState.VERIFIED
+                }
+            })
+        }
+        runCatching {
+            val ctrl = c.getSessionVerificationController()
+            ctrl.setDelegate(object : SessionVerificationControllerDelegate {
+                override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) {
+                    pendingRequest = details
+                    val name = (details.deviceDisplayName ?: "").ifBlank { details.deviceId }
+                    _verification.value = VerificationUi.Incoming(name)
+                }
+
+                override fun didAcceptVerificationRequest() {
+                    _verification.value = VerificationUi.Waiting
+                    scope.launch { runCatching { ctrl.startSasVerification() } }
+                }
+
+                override fun didStartSasVerification() {
+                    _verification.value = VerificationUi.Waiting
+                }
+
+                override fun didReceiveVerificationData(data: SessionVerificationData) {
+                    _verification.value = when (data) {
+                        is SessionVerificationData.Emojis -> VerificationUi.Compare(
+                            emojis = data.emojis.map { it.symbol() to it.description() },
+                            decimals = null,
+                        )
+                        is SessionVerificationData.Decimals -> VerificationUi.Compare(
+                            emojis = emptyList(),
+                            decimals = data.values.joinToString(" ") { it.toString() },
+                        )
+                        else -> VerificationUi.Failed("نوع تأیید پشتیبانی نمی‌شود")
+                    }
+                }
+
+                override fun didFail() {
+                    _verification.value = VerificationUi.Failed("تأیید ناموفق بود")
+                }
+
+                override fun didCancel() {
+                    _verification.value = VerificationUi.Failed("تأیید لغو شد")
+                }
+
+                override fun didFinish() {
+                    _verification.value = VerificationUi.Done
+                }
+            })
+            verificationController = ctrl
+        }
+    }
+
+    /** از این دستگاه درخواست تأیید می‌فرستد؛ باید روی دستگاه دیگر (مثلاً Element Web) قبول شود. */
+    suspend fun requestVerification() {
+        val ctrl = verificationController ?: run {
+            _verification.value = VerificationUi.Failed("هنوز آماده نیست؛ چند ثانیه بعد دوباره امتحان کنید")
+            return
+        }
+        _verification.value = VerificationUi.Waiting
+        try {
+            ctrl.requestDeviceVerification()
+        } catch (e: Exception) {
+            _verification.value = VerificationUi.Failed(e.message ?: "خطای نامشخص")
+        }
+    }
+
+    suspend fun acceptIncomingVerification() {
+        val ctrl = verificationController ?: return
+        val req = pendingRequest ?: return
+        _verification.value = VerificationUi.Waiting
+        try {
+            ctrl.acknowledgeVerificationRequest(req.senderProfile.userId, req.flowId)
+            ctrl.acceptVerificationRequest()
+        } catch (e: Exception) {
+            _verification.value = VerificationUi.Failed(e.message ?: "خطای نامشخص")
+        }
+    }
+
+    suspend fun approveVerification() {
+        try {
+            verificationController?.approveVerification()
+        } catch (e: Exception) {
+            _verification.value = VerificationUi.Failed(e.message ?: "خطای نامشخص")
+        }
+    }
+
+    suspend fun declineVerification() {
+        runCatching { verificationController?.declineVerification() }
+        _verification.value = VerificationUi.Idle
+    }
+
+    suspend fun cancelVerification() {
+        runCatching { verificationController?.cancelVerification() }
+        _verification.value = VerificationUi.Idle
+    }
+
+    fun dismissVerification() {
+        _verification.value = VerificationUi.Idle
+    }
+
     // ------------------------------------------------------- کلید بازیابی E2EE
 
     /** کلید بازیابی می‌سازد. اگر کاربر دستگاهش را گم کند، فقط با همین کلید می‌تواند تاریخچه را برگرداند. */
@@ -325,11 +461,13 @@ class MatrixService(private val context: Context) {
         val c = client ?: error("وارد نشده‌اید")
         val room = c.getRoom(roomId) ?: error("گفتگو پیدا نشد")
         val timeline = room.timeline()
-        return ChatSession(timeline).also { it.start() }
+        val me = runCatching { c.userId() }.getOrDefault("")
+        return ChatSession(timeline, me).also { it.start() }
     }
 
-    class ChatSession(private val timeline: Timeline) {
+    class ChatSession(private val timeline: Timeline, private val myUserId: String) {
         private val items = mutableListOf<TimelineItem>()
+        private val eventIds = ConcurrentHashMap<String, EventOrTransactionId>()
         private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
         val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
         private var handle: TaskHandle? = null
@@ -341,6 +479,7 @@ class MatrixService(private val context: Context) {
                 }
             })
             runCatching { timeline.paginateBackwards(40u) }
+            runCatching { timeline.markAsRead(ReceiptType.READ) }
         }
 
         suspend fun loadOlder() {
@@ -351,6 +490,35 @@ class MatrixService(private val context: Context) {
             val t = text.trim()
             if (t.isEmpty()) return
             timeline.send(messageEventContentFromMarkdown(t))
+        }
+
+        /** پاسخ به یک پیام. */
+        suspend fun reply(messageId: String, text: String) {
+            val t = text.trim()
+            if (t.isEmpty()) return
+            val eventId = (eventIds[messageId] as? EventOrTransactionId.EventId)?.eventId
+                ?: error("این پیام هنوز ارسال نشده است")
+            timeline.sendReply(messageEventContentFromMarkdown(t), eventId)
+        }
+
+        /** ویرایش پیام خودمان. */
+        suspend fun edit(messageId: String, text: String) {
+            val t = text.trim()
+            if (t.isEmpty()) return
+            val id = eventIds[messageId] ?: error("پیام پیدا نشد")
+            timeline.edit(id, EditedContent.RoomMessage(messageEventContentFromMarkdown(t)))
+        }
+
+        /** حذف پیام (برای همه). */
+        suspend fun delete(messageId: String) {
+            val id = eventIds[messageId] ?: error("پیام پیدا نشد")
+            timeline.redactEvent(id, null)
+        }
+
+        /** اگر این ری‌اکشن را قبلاً زده‌ایم برش می‌دارد، وگرنه اضافه می‌کند. */
+        suspend fun toggleReaction(messageId: String, key: String) {
+            val id = eventIds[messageId] ?: error("پیام پیدا نشد")
+            timeline.toggleReaction(id, key)
         }
 
         fun close() {
@@ -382,32 +550,74 @@ class MatrixService(private val context: Context) {
             }
         }
 
+        private fun nameOf(profile: ProfileDetails, userId: String): String =
+            (profile as? ProfileDetails.Ready)?.displayName ?: userId
+
+        private fun previewOf(content: TimelineItemContent): String {
+            val like = content as? TimelineItemContent.MsgLike ?: return "…"
+            return when (val kind = like.content.kind) {
+                is MsgLikeKind.Message -> kind.content.body
+                is MsgLikeKind.Redacted -> "پیام حذف شده"
+                else -> "…"
+            }
+        }
+
         private fun toMessage(item: TimelineItem): ChatMessage? {
             val ev = item.asEvent() ?: return null
-            val content = ev.content
+            val like = (ev.content as? TimelineItemContent.MsgLike)?.content ?: return null
+
             val body: String
             var undecryptable = false
-            if (content is TimelineItemContent.MsgLike) {
-                when (val kind = content.content.kind) {
-                    is MsgLikeKind.Message -> body = kind.content.body
-                    is MsgLikeKind.UnableToDecrypt -> {
-                        body = "🔒 این پیام روی این دستگاه قابل خواندن نیست"
-                        undecryptable = true
-                    }
-                    else -> return null
+            var deleted = false
+            var edited = false
+            when (val kind = like.kind) {
+                is MsgLikeKind.Message -> {
+                    body = kind.content.body
+                    edited = kind.content.isEdited
                 }
-            } else {
-                return null
+                is MsgLikeKind.UnableToDecrypt -> {
+                    body = "🔒 این پیام روی این دستگاه قابل خواندن نیست"
+                    undecryptable = true
+                }
+                is MsgLikeKind.Redacted -> {
+                    body = "🚫 این پیام حذف شد"
+                    deleted = true
+                }
+                else -> return null
             }
-            val profile = ev.senderProfile
-            val name = (profile as? ProfileDetails.Ready)?.displayName ?: ev.sender
+
+            val id = item.uniqueId().id
+            eventIds[id] = ev.eventOrTransactionId
+            val hasEventId = ev.eventOrTransactionId is EventOrTransactionId.EventId
+
+            val reply = like.inReplyTo?.let { r ->
+                when (val d = r.event()) {
+                    is EmbeddedEventDetails.Ready -> ReplyPreview(nameOf(d.senderProfile, d.sender), previewOf(d.content))
+                    else -> ReplyPreview("", "…")
+                }
+            }
+
+            val reactions = ev.reactions.map { r ->
+                ReactionSummary(
+                    key = r.key,
+                    count = r.senders.size,
+                    mine = r.senders.any { it.senderId == myUserId },
+                )
+            }
+
             return ChatMessage(
-                id = item.uniqueId().id,
-                sender = name,
+                id = id,
+                sender = nameOf(ev.senderProfile, ev.sender),
                 isOwn = ev.isOwn,
                 body = body,
                 timeMs = ev.timestamp.toLong(),
                 undecryptable = undecryptable,
+                deleted = deleted,
+                edited = edited,
+                canEdit = ev.isOwn && ev.isEditable && !deleted && hasEventId,
+                canReply = ev.canBeRepliedTo && hasEventId && !deleted,
+                reply = reply,
+                reactions = reactions,
             )
         }
     }
