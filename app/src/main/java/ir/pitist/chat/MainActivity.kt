@@ -32,6 +32,7 @@ import ir.pitist.chat.service.KeepAliveService
 import ir.pitist.chat.ui.ChatScreen
 import ir.pitist.chat.ui.LoginScreen
 import ir.pitist.chat.ui.NewChatScreen
+import ir.pitist.chat.ui.NewGroupScreen
 import ir.pitist.chat.ui.PitistTheme
 import ir.pitist.chat.ui.RecoveryScreen
 import ir.pitist.chat.ui.RoomListScreen
@@ -42,6 +43,7 @@ private sealed interface Screen {
     data object Rooms : Screen
     data class Chat(val roomId: String, val title: String) : Screen
     data object NewChat : Screen
+    data object NewGroup : Screen
     data object Recovery : Screen
 }
 
@@ -152,6 +154,9 @@ private fun AppRoot(
                 rooms = rooms,
                 onOpen = { screen = Screen.Chat(it.id, it.name) },
                 onNewChat = { newChatError = null; screen = Screen.NewChat },
+                onNewGroup = { screen = Screen.NewGroup },
+                onAcceptInvite = { r -> scope.launch { runCatching { matrix.acceptInvite(r.id) } } },
+                onDeclineInvite = { r -> scope.launch { runCatching { matrix.declineInvite(r.id) } } },
                 onRecovery = { screen = Screen.Recovery },
                 deviceVerified = deviceVerified,
                 onVerify = { scope.launch { matrix.requestVerification() } },
@@ -191,6 +196,15 @@ private fun AppRoot(
                             }
                         }
                     },
+                )
+            }
+
+            Screen.NewGroup -> {
+                BackHandler { screen = Screen.Rooms }
+                NewGroupScreen(
+                    matrix = matrix,
+                    onBack = { screen = Screen.Rooms },
+                    onCreated = { id, name -> screen = Screen.Chat(id, name) },
                 )
             }
 
