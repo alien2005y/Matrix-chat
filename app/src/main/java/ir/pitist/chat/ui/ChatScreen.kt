@@ -1,5 +1,12 @@
 package ir.pitist.chat.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,7 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +40,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ir.pitist.chat.data.ChatMessage
@@ -40,7 +51,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val QuickReactions = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     matrix: MatrixService,
@@ -48,10 +61,15 @@ fun ChatScreen(
     title: String,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
     var session by remember { mutableStateOf<MatrixService.ChatSession?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf("") }
     var sendError by remember { mutableStateOf<String?>(null) }
+    var selected by remember { mutableStateOf<ChatMessage?>(null) }
+    var replyTo by remember { mutableStateOf<ChatMessage?>(null) }
+    var editing by remember { mutableStateOf<ChatMessage?>(null) }
+    var confirmDelete by remember { mutableStateOf<ChatMessage?>(null) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(roomId) {
@@ -72,6 +90,76 @@ fun ChatScreen(
     val messages by (session?.messages ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList<ChatMessage>()))
         .collectAsStateWithLifecycle()
 
+    fun runAction(block: suspend () -> Unit) {
+        scope.launch {
+            try {
+                block()
+            } catch (e: Exception) {
+                sendError = "انجام نشد: ${e.message ?: "خطای نامشخص"}"
+            }
+        }
+    }
+
+    // ---- منوی عملیات روی پیام
+    selected?.let { m ->
+        AlertDialog(
+            onDismissRequest = { selected = null },
+            confirmButton = {},
+            text = {
+                Column {
+                    if (!m.deleted && !m.undecryptable) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            QuickReactions.forEach { e ->
+                                TextButton(onClick = {
+                                    selected = null
+                                    runAction { session?.toggleReaction(m.id, e) }
+                                }) { Text(e, style = MaterialTheme.typography.titleLarge) }
+                            }
+                        }
+                    }
+                    if (m.canReply) {
+                        TextButton(onClick = { selected = null; editing = null; replyTo = m }) { Text("پاسخ") }
+                    }
+                    if (!m.deleted && !m.undecryptable) {
+                        TextButton(onClick = {
+                            selected = null
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("message", m.body))
+                        }) { Text("کپی متن") }
+                    }
+                    if (m.canEdit) {
+                        TextButton(onClick = {
+                            selected = null
+                            replyTo = null
+                            editing = m
+                            draft = m.body
+                        }) { Text("ویرایش") }
+                    }
+                    if (m.isOwn && !m.deleted) {
+                        TextButton(onClick = { selected = null; confirmDelete = m }) {
+                            Text("حذف", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    confirmDelete?.let { m ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("حذف پیام") },
+            text = { Text("این پیام برای همه حذف می‌شود. ادامه می‌دهید؟") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = null
+                    runAction { session?.delete(m.id) }
+                }) { Text("حذف", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("انصراف") } },
+        )
+    }
+
     Scaffold(
         modifier = Modifier.imePadding(),
         topBar = {
@@ -85,6 +173,20 @@ fun ChatScreen(
                 sendError?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
+                replyTo?.let { r ->
+                    ComposerBanner(
+                        label = "پاسخ به ${r.sender}",
+                        text = r.body,
+                        onCancel = { replyTo = null },
+                    )
+                }
+                editing?.let { e ->
+                    ComposerBanner(
+                        label = "ویرایش پیام",
+                        text = e.body,
+                        onCancel = { editing = null; draft = "" },
+                    )
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = draft,
@@ -96,20 +198,30 @@ fun ChatScreen(
                     Button(
                         onClick = {
                             val text = draft
+                            val edit = editing
+                            val rep = replyTo
                             draft = ""
                             sendError = null
+                            editing = null
+                            replyTo = null
                             scope.launch {
                                 try {
-                                    session?.send(text)
+                                    when {
+                                        edit != null -> session?.edit(edit.id, text)
+                                        rep != null -> session?.reply(rep.id, text)
+                                        else -> session?.send(text)
+                                    }
                                 } catch (e: Exception) {
                                     draft = text
+                                    editing = edit
+                                    replyTo = rep
                                     sendError = "ارسال ناموفق بود: ${e.message ?: "خطای نامشخص"}"
                                 }
                             }
                         },
                         enabled = session != null && draft.isNotBlank(),
                         modifier = Modifier.padding(start = 8.dp),
-                    ) { Text("ارسال") }
+                    ) { Text(if (editing != null) "ثبت" else "ارسال") }
                 }
             }
         },
@@ -122,7 +234,13 @@ fun ChatScreen(
                     reverseLayout = true,
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(messages.asReversed(), key = { it.id }) { MessageBubble(it) }
+                    items(messages.asReversed(), key = { it.id }) { m ->
+                        MessageBubble(
+                            m = m,
+                            onLongPress = { selected = m },
+                            onReact = { key -> runAction { session?.toggleReaction(m.id, key) } },
+                        )
+                    }
                 }
             }
         }
@@ -130,7 +248,25 @@ fun ChatScreen(
 }
 
 @Composable
-private fun MessageBubble(m: ChatMessage) {
+private fun ComposerBanner(label: String, text: String, onCancel: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+    ) {
+        Row(Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+            }
+            TextButton(onClick = onCancel) { Text("✕") }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MessageBubble(m: ChatMessage, onLongPress: () -> Unit, onReact: (String) -> Unit) {
     val time = remember(m.timeMs) { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(m.timeMs)) }
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -139,18 +275,58 @@ private fun MessageBubble(m: ChatMessage) {
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = if (m.isOwn) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.widthIn(max = 300.dp),
+            modifier = Modifier
+                .widthIn(max = 300.dp)
+                .combinedClickable(onClick = {}, onLongClick = onLongPress),
         ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 if (!m.isOwn) {
                     Text(m.sender, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 }
+                m.reply?.let { r ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    ) {
+                        Column(Modifier.padding(8.dp)) {
+                            if (r.sender.isNotBlank()) {
+                                Text(r.sender, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
+                            Text(r.body, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
                 Text(
                     m.body,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = if (m.undecryptable) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
+                    color = if (m.undecryptable || m.deleted) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
                 )
-                Text(time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                if (m.reactions.isNotEmpty()) {
+                    Row(
+                        Modifier.padding(top = 4.dp).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        m.reactions.forEach { r ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (r.mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.clickable { onReact(r.key) },
+                            ) {
+                                Text(
+                                    "${r.key} ${r.count}",
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+                }
+                Text(
+                    if (m.edited) "$time · ویرایش‌شده" else time,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.outline,
+                )
             }
         }
     }
