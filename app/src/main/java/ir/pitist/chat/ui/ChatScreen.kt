@@ -22,6 +22,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -70,6 +72,10 @@ fun ChatScreen(
     var replyTo by remember { mutableStateOf<ChatMessage?>(null) }
     var editing by remember { mutableStateOf<ChatMessage?>(null) }
     var confirmDelete by remember { mutableStateOf<ChatMessage?>(null) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var showAddMember by remember { mutableStateOf(false) }
+    var showLeave by remember { mutableStateOf(false) }
+    var memberId by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(roomId) {
@@ -160,12 +166,70 @@ fun ChatScreen(
         )
     }
 
+    if (showAddMember) {
+        AlertDialog(
+            onDismissRequest = { showAddMember = false },
+            title = { Text("افزودن عضو") },
+            text = {
+                OutlinedTextField(
+                    value = memberId,
+                    onValueChange = { memberId = it },
+                    label = { Text("شناسه کامل، مثل @نام:pitist.ir") },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = memberId.trim().startsWith("@") && memberId.contains(":"),
+                    onClick = {
+                        val id = memberId
+                        showAddMember = false
+                        memberId = ""
+                        runAction { matrix.inviteUser(roomId, id) }
+                    },
+                ) { Text("دعوت") }
+            },
+            dismissButton = { TextButton(onClick = { showAddMember = false }) { Text("انصراف") } },
+        )
+    }
+
+    if (showLeave) {
+        AlertDialog(
+            onDismissRequest = { showLeave = false },
+            title = { Text("ترک گفتگو") },
+            text = { Text("از این گفتگو خارج می‌شوید و دیگر پیام‌هایش را نمی‌بینید. ادامه می‌دهید؟") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showLeave = false
+                    scope.launch {
+                        try {
+                            matrix.leaveRoom(roomId)
+                            onBack()
+                        } catch (e: Exception) {
+                            sendError = "خروج ناموفق بود: ${e.message ?: "خطای نامشخص"}"
+                        }
+                    }
+                }) { Text("ترک کردن", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { showLeave = false }) { Text("انصراف") } },
+        )
+    }
+
     Scaffold(
         modifier = Modifier.imePadding(),
         topBar = {
             TopAppBar(
                 title = { Text(title) },
                 navigationIcon = { TextButton(onClick = onBack) { Text("بازگشت") } },
+                actions = {
+                    Box {
+                        TextButton(onClick = { menuOpen = true }) { Text("⋮") }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(text = { Text("افزودن عضو") }, onClick = { menuOpen = false; showAddMember = true })
+                            DropdownMenuItem(text = { Text("ترک گفتگو") }, onClick = { menuOpen = false; showLeave = true })
+                        }
+                    }
+                },
             )
         },
         bottomBar = {

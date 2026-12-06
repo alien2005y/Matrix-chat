@@ -42,7 +42,7 @@ fun VerificationDialog(
             text = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.padding(end = 12.dp))
-                    Text("روی دستگاه دیگر (مثلاً Element Web) درخواست تأیید را بپذیرید و صبر کنید.")
+                    Text("روی دستگاه دیگر (مثلاً Element Web) درخواست را بپذیرید و روش «مقایسه ایموجی» را انتخاب کنید (کد QR در این اپ پشتیبانی نمی‌شود).")
                 }
             },
             confirmButton = { TextButton(onClick = onCancel) { Text("لغو") } },
