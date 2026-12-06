@@ -8,6 +8,8 @@ import ir.pitist.chat.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +27,7 @@ import org.matrix.rustcomponents.sdk.EnableRecoveryProgress
 import org.matrix.rustcomponents.sdk.EnableRecoveryProgressListener
 import org.matrix.rustcomponents.sdk.HttpCertificate
 import org.matrix.rustcomponents.sdk.HttpSettings
+import org.matrix.rustcomponents.sdk.Membership
 import org.matrix.rustcomponents.sdk.MsgLikeKind
 import org.matrix.rustcomponents.sdk.ProfileDetails
 import org.matrix.rustcomponents.sdk.RoomListEntriesDynamicFilterKind
@@ -197,6 +200,7 @@ class MatrixService(private val context: Context) {
         verificationStateHandle = null
         verificationController = null
         pendingRequest = null
+        lastVerificationInitError = null
         _verification.value = VerificationUi.Idle
         _deviceVerified.value = null
         store.clear()
@@ -268,6 +272,7 @@ class MatrixService(private val context: Context) {
                     name = info?.displayName ?: item.displayName() ?: item.id(),
                     unread = (info?.numUnreadMessages ?: 0uL).toLong(),
                     isDirect = info?.isDirect ?: false,
+                    isInvite = info?.membership == Membership.INVITED,
                 )
             }
             notifyNewMessages(list)
@@ -318,6 +323,50 @@ class MatrixService(private val context: Context) {
         )
     }
 
+    // ---------------------------------------------------------------- گروه‌ها
+
+    /** گروه رمزنگاری‌شده می‌سازد و شناسه‌اش را برمی‌گرداند. */
+    suspend fun createGroup(name: String, topic: String?, members: List<String>): String {
+        val c = client ?: error("وارد نشده‌اید")
+        return c.createRoom(
+            CreateRoomParameters(
+                name = name.trim(),
+                topic = topic?.trim()?.ifBlank { null },
+                isEncrypted = true,
+                isDirect = false,
+                visibility = RoomVisibility.Private,
+                preset = RoomPreset.PRIVATE_CHAT,
+                invite = members,
+                avatar = null,
+                powerLevelContentOverride = null,
+                joinRuleOverride = null,
+                historyVisibilityOverride = null,
+                canonicalAlias = null,
+            )
+        )
+    }
+
+    suspend fun acceptInvite(roomId: String) {
+        val c = client ?: error("وارد نشده‌اید")
+        c.joinRoomById(roomId)
+    }
+
+    suspend fun declineInvite(roomId: String) {
+        val c = client ?: error("وارد نشده‌اید")
+        c.getRoom(roomId)?.leave()
+    }
+
+    suspend fun leaveRoom(roomId: String) {
+        val c = client ?: error("وارد نشده‌اید")
+        c.getRoom(roomId)?.leave()
+    }
+
+    suspend fun inviteUser(roomId: String, userId: String) {
+        val c = client ?: error("وارد نشده‌اید")
+        val room = c.getRoom(roomId) ?: error("گفتگو پیدا نشد")
+        room.inviteUserById(userId.trim())
+    }
+
     // ------------------------------------------------------------ تأیید دستگاه
 
     private val _verification = MutableStateFlow<VerificationUi>(VerificationUi.Idle)
@@ -330,6 +379,74 @@ class MatrixService(private val context: Context) {
     private var verificationStateHandle: TaskHandle? = null
     private var pendingRequest: SessionVerificationRequestDetails? = null
 
+    private val verificationInitMutex = Mutex()
+    @Volatile private var lastVerificationInitError: String? = null
+
+    private fun buildDelegate(ctrl: SessionVerificationController) = object : SessionVerificationControllerDelegate {
+        override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) {
+            pendingRequest = details
+            val name = (details.deviceDisplayName ?: "").ifBlank { details.deviceId }
+            _verification.value = VerificationUi.Incoming(name)
+        }
+
+        override fun didAcceptVerificationRequest() {
+            _verification.value = VerificationUi.Waiting
+            scope.launch { runCatching { ctrl.startSasVerification() } }
+        }
+
+        override fun didStartSasVerification() {
+            _verification.value = VerificationUi.Waiting
+        }
+
+        override fun didReceiveVerificationData(data: SessionVerificationData) {
+            _verification.value = when (data) {
+                is SessionVerificationData.Emojis -> VerificationUi.Compare(
+                    emojis = data.emojis.map { it.symbol() to it.description() },
+                    decimals = null,
+                )
+                is SessionVerificationData.Decimals -> VerificationUi.Compare(
+                    emojis = emptyList(),
+                    decimals = data.values.joinToString(" ") { it.toString() },
+                )
+                else -> VerificationUi.Failed("نوع تأیید پشتیبانی نمی‌شود")
+            }
+        }
+
+        override fun didFail() {
+            _verification.value = VerificationUi.Failed("تأیید ناموفق بود")
+        }
+
+        override fun didCancel() {
+            _verification.value = VerificationUi.Failed("تأیید لغو شد")
+        }
+
+        override fun didFinish() {
+            _verification.value = VerificationUi.Done
+        }
+    }
+
+    /**
+     * کنترلر تأیید را می‌سازد. این کار تا وقتی هویت رمزنگاری خودمان از سرور نیامده خطا می‌دهد،
+     * پس اول هویت را از سرور می‌گیریم و در صورت خطا دلیلش را نگه می‌داریم.
+     */
+    private suspend fun ensureVerificationController(): SessionVerificationController? =
+        verificationInitMutex.withLock {
+            verificationController?.let { return@withLock it }
+            val c = client ?: return@withLock null
+            try {
+                withTimeoutOrNull(15_000) { runCatching { c.encryption().waitForE2eeInitializationTasks() } }
+                runCatching { c.encryption().userIdentity(c.userId(), true) }
+                val ctrl = c.getSessionVerificationController()
+                ctrl.setDelegate(buildDelegate(ctrl))
+                verificationController = ctrl
+                lastVerificationInitError = null
+                ctrl
+            } catch (e: Exception) {
+                lastVerificationInitError = e.message ?: e.toString()
+                null
+            }
+        }
+
     private suspend fun initVerification(c: Client) {
         runCatching {
             val enc = c.encryption()
@@ -340,58 +457,16 @@ class MatrixService(private val context: Context) {
                 }
             })
         }
-        runCatching {
-            val ctrl = c.getSessionVerificationController()
-            ctrl.setDelegate(object : SessionVerificationControllerDelegate {
-                override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) {
-                    pendingRequest = details
-                    val name = (details.deviceDisplayName ?: "").ifBlank { details.deviceId }
-                    _verification.value = VerificationUi.Incoming(name)
-                }
-
-                override fun didAcceptVerificationRequest() {
-                    _verification.value = VerificationUi.Waiting
-                    scope.launch { runCatching { ctrl.startSasVerification() } }
-                }
-
-                override fun didStartSasVerification() {
-                    _verification.value = VerificationUi.Waiting
-                }
-
-                override fun didReceiveVerificationData(data: SessionVerificationData) {
-                    _verification.value = when (data) {
-                        is SessionVerificationData.Emojis -> VerificationUi.Compare(
-                            emojis = data.emojis.map { it.symbol() to it.description() },
-                            decimals = null,
-                        )
-                        is SessionVerificationData.Decimals -> VerificationUi.Compare(
-                            emojis = emptyList(),
-                            decimals = data.values.joinToString(" ") { it.toString() },
-                        )
-                        else -> VerificationUi.Failed("نوع تأیید پشتیبانی نمی‌شود")
-                    }
-                }
-
-                override fun didFail() {
-                    _verification.value = VerificationUi.Failed("تأیید ناموفق بود")
-                }
-
-                override fun didCancel() {
-                    _verification.value = VerificationUi.Failed("تأیید لغو شد")
-                }
-
-                override fun didFinish() {
-                    _verification.value = VerificationUi.Done
-                }
-            })
-            verificationController = ctrl
+        repeat(10) {
+            if (ensureVerificationController() != null) return
+            delay(4000)
         }
     }
 
     /** از این دستگاه درخواست تأیید می‌فرستد؛ باید روی دستگاه دیگر (مثلاً Element Web) قبول شود. */
     suspend fun requestVerification() {
-        val ctrl = verificationController ?: run {
-            _verification.value = VerificationUi.Failed("هنوز آماده نیست؛ چند ثانیه بعد دوباره امتحان کنید")
+        val ctrl = ensureVerificationController() ?: run {
+            _verification.value = VerificationUi.Failed("آماده نشد: ${lastVerificationInitError ?: "هنوز همگام‌سازی کامل نشده"}")
             return
         }
         _verification.value = VerificationUi.Waiting

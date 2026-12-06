@@ -13,6 +13,7 @@ data class RoomSummary(
     val name: String,
     val unread: Long,
     val isDirect: Boolean,
+    val isInvite: Boolean = false,
 )
 
 data class ReactionSummary(
